@@ -27,7 +27,7 @@ Endpoints:
 
 - `POST|GET|DELETE /mcp/{namespace}` streamable HTTP MCP; tools are named `{server}__{tool}`
 - `GET /.well-known/oauth-protected-resource[/mcp/{namespace}]` RFC 9728 metadata, per namespace
-- `GET /healthz` upstream states, pids and tool counts; 503 if any upstream is failed
+- `GET /healthz` upstream states, pids and tool counts; 503 if any stdio upstream is failed (a down remote shows as `starting` with its last error)
 - `GET /audit?namespace=&server=&tool=&status=&since=24h&limit=100` recent tool calls (bearer required)
 
 ## Audit log
@@ -340,7 +340,9 @@ in `/healthz`. Tool-level errors (`isError: true`) never trip the breaker.
 
 Upstreams are either stdio (`command`) or remote streamable HTTP (`url` plus
 optional `headers`). Remote upstreams get the same health checks, restarts,
-limits and audit as local ones.
+limits and audit as local ones, except that they are never marked failed: a
+remote that is down keeps retrying with backoff capped at 60s and stays
+`starting` with its last error until it answers again.
 
 ## OAuth-protected upstreams
 
@@ -445,7 +447,7 @@ for client prerequisites, redirect allowlists, and refresh-token settings.
 
 One child per `(namespace, server)`, started at boot in its own process group,
 shared by every client session. Health is checked with `ping` every 30s;
-crashes restart with exponential backoff (1s to 60s) and an upstream is marked
+crashes restart with exponential backoff (1s to 60s) and a child is marked
 failed after 5 consecutive failures. Stopping signals the whole process group,
 so `uvx`/`npx` wrappers do not leave grandchildren behind. The test suite
 asserts that the number of live children equals the number of configured,

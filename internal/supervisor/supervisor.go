@@ -86,8 +86,9 @@ type Options struct {
 	// StableAfter is how long a child must stay up before its consecutive
 	// failure counter resets.
 	StableAfter time.Duration
-	// MaxFailures is the number of consecutive failed runs before an upstream
-	// is marked Failed and no longer restarted.
+	// MaxFailures is the number of consecutive failed runs before a stdio
+	// upstream is marked Failed and no longer restarted. Remote upstreams
+	// retry forever at BackoffMax.
 	MaxFailures int
 	// BaseEnv is the allowlist of host environment variables passed to every child.
 	BaseEnv []string
@@ -334,14 +335,18 @@ func (u *Upstream) run(ctx context.Context, firstDone func()) {
 		failures := u.failures
 		u.mu.Unlock()
 
-		if failures >= opts.MaxFailures {
+		// a remote lives outside our control (it may just be redeploying), so it
+		// is never given up on; only local children are marked Failed
+		if failures >= opts.MaxFailures && !u.spec.Remote() {
 			log.Error("upstream failed too many times, giving up", "failures", failures, "err", err)
 			u.setState(Failed, err)
 			return
 		}
-		delay := min(opts.BackoffMin<<(failures-1), opts.BackoffMax)
+		// clamp the shift so a long remote outage cannot overflow the duration
+		delay := min(opts.BackoffMin<<min(failures-1, 30), opts.BackoffMax)
 		log.Warn("upstream exited, restarting", "err", err, "failures", failures, "backoff", delay)
 		u.setState(Starting, err)
+		signalFirst()
 		select {
 		case <-ctx.Done():
 			u.setState(Stopped, nil)
