@@ -176,7 +176,12 @@ func TestSessionsSurviveRestartAndRejectTampering(t *testing.T) {
 	if other.validSession(c) {
 		t.Error("a different token must not accept the cookie")
 	}
-	if a.validSession(c[:len(c)-1]+"0") || a.validSession("") || a.validSession("garbage") {
+	// flip the last hex digit; replacing it with a fixed digit is a no-op when it already is that digit
+	last := "0"
+	if c[len(c)-1] == '0' {
+		last = "1"
+	}
+	if a.validSession(c[:len(c)-1]+last) || a.validSession("") || a.validSession("garbage") {
 		t.Error("tampered or malformed cookies must be rejected")
 	}
 	body := "1." + strings.Repeat("0", 32)
