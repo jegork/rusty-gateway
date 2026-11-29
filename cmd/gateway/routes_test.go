@@ -8,6 +8,7 @@ import (
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
@@ -129,6 +130,42 @@ args = ["` + strings.Join(args, `", "`) + `"]
 	res, err := sess.CallTool(context.Background(), &mcp.CallToolParams{Name: "fake__echo", Arguments: map[string]any{"a": 1}})
 	if err != nil || res.Content[0].(*mcp.TextContent).Text != `{"a":1}` {
 		t.Fatalf("call: %v %+v", err, res)
+	}
+}
+
+// a remote upstream being redeployed must not make the gateway itself look
+// unhealthy, or the orchestrator restarts a gateway that is fine
+func TestHealthzStaysOKWhileRemoteIsDown(t *testing.T) {
+	down := httptest.NewServer(http.NotFoundHandler())
+	down.Close()
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	sup := supervisor.New([]supervisor.Spec{{ID: "personal/remote", URL: down.URL}}, supervisor.Options{
+		Logger: log, BackoffMin: 10 * time.Millisecond, BackoffMax: 20 * time.Millisecond, MaxFailures: 2,
+	})
+	gw := gateway.New(sup, nil, gateway.Options{Logger: log})
+	sup.Start(context.Background())
+	defer sup.Stop()
+	authn, err := auth.New(context.Background(), auth.Config{PublicURL: "http://gw.test", StaticToken: "s3cret", Logger: log})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(newMux(&config.Config{}, authn, gw, sup, nil, nil, nil))
+	defer srv.Close()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for sup.Statuses()[0].Restarts <= 4 {
+		if time.Now().After(deadline) {
+			t.Fatalf("remote never retried: %+v", sup.Statuses()[0])
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	res, err := http.Get(srv.URL + "/healthz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		t.Errorf("healthz with a down remote: %d, %+v", res.StatusCode, sup.Statuses()[0])
 	}
 }
 

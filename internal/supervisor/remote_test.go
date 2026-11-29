@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -68,8 +69,46 @@ func TestRemoteUpstream(t *testing.T) {
 	if st := s.Statuses()[0]; st.State != "ready" || st.Restarts > 1 {
 		t.Errorf("remote upstream keeps restarting on unsupported ping: %+v", st)
 	}
-	waitFor(t, "bad key upstream to fail", func() bool { return s.Statuses()[1].State == "failed" })
-	if e := s.Statuses()[1].Error; e == "" {
-		t.Error("failed upstream should carry an error")
+	waitFor(t, "bad key upstream to report an error", func() bool { return s.Statuses()[1].Error != "" })
+	if st := s.Statuses()[1]; st.State != "starting" {
+		t.Errorf("a remote upstream must keep retrying rather than fail: %+v", st)
+	}
+}
+
+// a remote that is down for longer than the stdio give-up window (a separate
+// app being redeployed) must come back on its own once it is reachable again
+func TestRemoteUpstreamRecoversAfterLongOutage(t *testing.T) {
+	ts := remoteServer(t)
+	var up atomic.Bool
+	flaky := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !up.Load() {
+			http.Error(w, "redeploying", http.StatusBadGateway)
+			return
+		}
+		r.Header.Set("X-Api-Key", "k1")
+		ts.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(flaky.Close)
+
+	opts := fastOpts()
+	opts.StartTimeout = time.Second
+	s := New([]Spec{{ID: "ns/flaky", URL: flaky.URL}}, opts)
+	start := time.Now()
+	s.Start(context.Background())
+	defer s.Stop()
+	if time.Since(start) > opts.StartTimeout {
+		t.Errorf("Start blocked on an unreachable remote for %v", time.Since(start))
+	}
+
+	waitFor(t, "more restarts than MaxFailures", func() bool { return s.Statuses()[0].Restarts > 2*opts.MaxFailures })
+	st := s.Statuses()[0]
+	if st.State != "starting" || st.Error == "" {
+		t.Errorf("down remote should be retrying with its last error: %+v", st)
+	}
+
+	up.Store(true)
+	waitFor(t, "remote to recover", func() bool { return s.Statuses()[0].State == "ready" })
+	if st := s.Statuses()[0]; st.Tools != 1 || st.Error != "" {
+		t.Errorf("%+v", st)
 	}
 }

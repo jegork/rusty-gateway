@@ -106,7 +106,7 @@ One `Upstream` per `(namespace, server)`, started once at boot and shared by eve
 
 **Stopping.** Signal the whole group, not just the direct child — this is what stops `uvx` and `npx` wrappers from orphaning their grandchildren: SIGTERM the group, close stdin and let the SDK wait/escalate, then SIGKILL the group.
 
-**Health.** `Ping()` every 30s. On failure or unexpected exit, restart with exponential backoff (1s → 60s cap), and mark the upstream `Failed` after 5 consecutive failures. The failure counter resets once a child has stayed up for 60s. Failed upstreams are reported in `/healthz` and their tools disappear from the namespace rather than erroring at call time.
+**Health.** `Ping()` every 30s. On failure or unexpected exit, restart with exponential backoff (1s → 60s cap), and mark a stdio upstream `Failed` after 5 consecutive failures. Remote upstreams are never marked `Failed`; they keep retrying at the backoff cap and stay `Starting` with their last error, so a redeploying remote does not turn `/healthz` red. The failure counter resets once a child has stayed up for 60s. Failed upstreams are reported in `/healthz` and their tools disappear from the namespace rather than erroring at call time.
 
 **Invariant asserted in tests:** the number of live children equals the number of configured, non-failed upstreams, regardless of how many clients connect, disconnect, or reconnect.
 
