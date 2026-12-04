@@ -342,7 +342,10 @@ Upstreams are either stdio (`command`) or remote streamable HTTP (`url` plus
 optional `headers`). Remote upstreams get the same health checks, restarts,
 limits and audit as local ones, except that they are never marked failed: a
 remote that is down keeps retrying with backoff capped at 60s and stays
-`starting` with its last error until it answers again.
+`starting` with its last error until it answers again. The gateway also
+lists a remote's tools again every 5 minutes, so a remote redeployed behind
+the same address shows new tools without a restart even when it sends no
+`list_changed`; a failed listing reconnects it like a failed ping.
 
 ## OAuth-protected upstreams
 
