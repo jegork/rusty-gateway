@@ -119,7 +119,7 @@ A namespace is a name, a list of servers, and an endpoint path.
 - Endpoint: `POST /mcp/{namespace}` (streamable HTTP)
 - Tool naming: `{server}__{tool}`
 - Collisions: prefixing makes them impossible within a namespace; two namespaces are independent
-- `tools/list` returns the union across that namespace's ready upstreams; `tools/list_changed` from an upstream re-syncs it
+- `tools/list` returns the union across that namespace's ready upstreams; `tools/list_changed` from an upstream re-syncs it, and remote upstreams are re-listed every 5 minutes because they may change without sending it
 
 ---
 
