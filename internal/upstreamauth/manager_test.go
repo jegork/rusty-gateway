@@ -5,6 +5,8 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -37,6 +39,10 @@ type fakeAS struct {
 	// gate, when set, mimics cloudflare access: server-to-server requests
 	// without these headers are redirected to a login page
 	gate map[string]string
+	// refreshErr, when set, is the oauth error code every refresh gets
+	refreshErr string
+	// tokenStatus, when set, makes the token endpoint answer with this bare status
+	tokenStatus int
 }
 
 func newFakeAS(t *testing.T) *fakeAS {
@@ -67,10 +73,11 @@ func newFakeAS(t *testing.T) *fakeAS {
 	mux.HandleFunc("/register", func(w http.ResponseWriter, r *http.Request) {
 		f.mu.Lock()
 		f.clients++
+		id := fmt.Sprintf("dcr-client-%d", f.clients)
 		f.mu.Unlock()
 		var md map[string]any
 		json.NewDecoder(r.Body).Decode(&md)
-		md["client_id"] = "dcr-client"
+		md["client_id"] = id
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusCreated)
 		json.NewEncoder(w).Encode(md)
@@ -88,6 +95,10 @@ func newFakeAS(t *testing.T) *fakeAS {
 		r.ParseForm()
 		f.mu.Lock()
 		defer f.mu.Unlock()
+		if f.tokenStatus != 0 {
+			http.Error(w, "down", f.tokenStatus)
+			return
+		}
 		switch r.Form.Get("grant_type") {
 		case "authorization_code":
 			if !f.codes[r.Form.Get("code")] {
@@ -97,6 +108,10 @@ func newFakeAS(t *testing.T) *fakeAS {
 			delete(f.codes, r.Form.Get("code"))
 		case "refresh_token":
 			f.refreshN++
+			if f.refreshErr != "" {
+				oauthError(w, f.refreshErr)
+				return
+			}
 			if f.revoked || !f.refresh[r.Form.Get("refresh_token")] {
 				oauthError(w, "invalid_grant")
 				return
@@ -168,7 +183,19 @@ func newHarness(t *testing.T, as *fakeAS, storePath string) *harness {
 
 func newHarnessWithHeaders(t *testing.T, as *fakeAS, storePath string, headers map[string]string) *harness {
 	t.Helper()
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	return newHarnessFor(t, as, storePath, Upstream{Headers: headers}, nil)
+}
+
+// newHarnessFor builds a harness for up, whose ID and URL are filled in; logs
+// go to logOut when it is not nil.
+func newHarnessFor(t *testing.T, as *fakeAS, storePath string, up Upstream, logOut io.Writer) *harness {
+	t.Helper()
+	up.ID, up.URL = "p/notion", as.srv.URL+"/mcp"
+	headers := up.Headers
+	if logOut == nil {
+		logOut = os.Stderr
+	}
+	log := slog.New(slog.NewTextHandler(logOut, &slog.HandlerOptions{Level: slog.LevelWarn}))
 	store, err := OpenStore(storePath)
 	if err != nil {
 		t.Fatal(err)
@@ -180,7 +207,7 @@ func newHarnessWithHeaders(t *testing.T, as *fakeAS, storePath string, headers m
 	mux := http.NewServeMux()
 	h.gw = httptest.NewServer(mux)
 	t.Cleanup(h.gw.Close)
-	h.mgr, err = New(h.gw.URL, store, []Upstream{{ID: "p/notion", URL: as.srv.URL + "/mcp", Headers: headers}}, log)
+	h.mgr, err = New(h.gw.URL, store, []Upstream{up}, log)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -5,6 +5,7 @@ package supervisor
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -86,6 +87,10 @@ type Options struct {
 	// StableAfter is how long a child must stay up before its consecutive
 	// failure counter resets.
 	StableAfter time.Duration
+	// ToolRefreshInterval is how often a remote upstream's tools are listed
+	// again: a redeployed remote behind the same address keeps the session
+	// alive and often sends no list_changed.
+	ToolRefreshInterval time.Duration
 	// MaxFailures is the number of consecutive failed runs before a stdio
 	// upstream is marked Failed and no longer restarted. Remote upstreams
 	// retry forever at BackoffMax.
@@ -112,6 +117,9 @@ type OAuthProvider interface {
 func (o *Options) defaults() {
 	if o.PingInterval == 0 {
 		o.PingInterval = 30 * time.Second
+	}
+	if o.ToolRefreshInterval == 0 {
+		o.ToolRefreshInterval = 5 * time.Minute
 	}
 	if o.StartTimeout == 0 {
 		o.StartTimeout = 30 * time.Second
@@ -439,6 +447,13 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 	if skipPing {
 		ticker.Stop()
 	}
+	// a stdio child that changes is a restarted process, which reconnects anyway
+	var toolRefresh <-chan time.Time
+	if u.spec.Remote() {
+		t := time.NewTicker(opts.ToolRefreshInterval)
+		defer t.Stop()
+		toolRefresh = t.C
+	}
 	pinged := false // a ping has succeeded on this session
 	for {
 		select {
@@ -470,6 +485,15 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 			default:
 				u.shutdown(sess, pid)
 				return fmt.Errorf("ping: %w", err)
+			}
+		case <-toolRefresh:
+			rctx, cancel := context.WithTimeout(ctx, opts.StartTimeout)
+			err := u.refreshTools(rctx)
+			cancel()
+			// like a failed ping: the run loop reconnects with backoff
+			if err != nil && ctx.Err() == nil {
+				u.shutdown(sess, pid)
+				return fmt.Errorf("tools/list refresh: %w", err)
 			}
 		}
 	}
@@ -539,13 +563,25 @@ func (u *Upstream) refreshTools(ctx context.Context) error {
 		cursor = res.NextCursor
 	}
 	u.mu.Lock()
+	changed := !sameTools(u.tools, tools)
 	u.tools = tools
 	ready := u.state == Ready
 	u.mu.Unlock()
-	if ready {
+	if ready && changed {
 		u.sup.opts.OnChange(u.spec.ID)
 	}
 	return nil
+}
+
+// sameTools compares the wire form, so a changed description or schema counts
+// as a change too.
+func sameTools(a, b []*mcp.Tool) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	ja, errA := json.Marshal(a)
+	jb, errB := json.Marshal(b)
+	return errA == nil && errB == nil && bytes.Equal(ja, jb)
 }
 
 // shutdown terminates the child and everything it spawned. The SDK's Close

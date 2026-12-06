@@ -208,15 +208,16 @@ type persistingSource struct {
 func (p *persistingSource) Token() (*oauth2.Token, error) {
 	tok, err := p.inner.Token()
 	if err != nil {
-		// invalid_grant, or a 400/401 from a server that does not label its
-		// errors, means the refresh token is dead
-		var re *oauth2.RetrieveError
-		if errors.As(err, &re) && (re.ErrorCode == "invalid_grant" ||
-			(re.ErrorCode == "" && re.Response != nil && (re.Response.StatusCode == 400 || re.Response.StatusCode == 401))) {
-			p.m.invalidate(p.e)
-			return nil, fmt.Errorf("%w: refresh rejected: %v", ErrLoginRequired, err)
+		if !loginDead(err) {
+			return nil, err
 		}
-		return nil, err
+		var re *oauth2.RetrieveError
+		if errors.As(err, &re) && clientRejected(re.ErrorCode) && p.e.up.Preregistered != nil {
+			p.m.log.Error("authorization server rejected the configured client; check oauth_client_id and oauth_client_secret_env",
+				"upstream", p.e.up.ID, "client_id", p.cfg.ClientID, "err", err)
+		}
+		p.m.invalidate(p.e)
+		return nil, fmt.Errorf("%w: refresh rejected: %v", ErrLoginRequired, err)
 	}
 	p.mu.Lock()
 	changed := p.last == nil || tok.AccessToken != p.last.AccessToken || tok.RefreshToken != p.last.RefreshToken
@@ -233,6 +234,31 @@ func (p *persistingSource) Token() (*oauth2.Token, error) {
 		}
 	}
 	return tok, nil
+}
+
+// x/oauth2 returns this as a plain error, not a RetrieveError
+const errNoRefreshToken = "oauth2: token expired and refresh token is not set"
+
+// loginDead reports whether a refresh failure means only a new login can
+// help. A dead grant (invalid_grant, or a 400/401 from a server that does not
+// label its errors), a client the server no longer accepts, and an expired
+// token with nothing to refresh it all qualify; a token endpoint that is down
+// or failing (5xx, network) does not, so the credentials are kept.
+func loginDead(err error) bool {
+	var re *oauth2.RetrieveError
+	if errors.As(err, &re) {
+		if re.ErrorCode == "invalid_grant" || clientRejected(re.ErrorCode) {
+			return true
+		}
+		return re.ErrorCode == "" && re.Response != nil && (re.Response.StatusCode == 400 || re.Response.StatusCode == 401)
+	}
+	return err.Error() == errNoRefreshToken
+}
+
+// clientRejected covers a client the server deleted or no longer lets refresh;
+// a fresh login registers a new one unless the client is preregistered.
+func clientRejected(code string) bool {
+	return code == "invalid_client" || code == "unauthorized_client"
 }
 
 // AutoLogin starts a login for every upstream without credentials and logs
