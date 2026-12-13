@@ -537,7 +537,7 @@ Each release publishes tarballs for linux/darwin on amd64/arm64 and a
 multi-arch image at `ghcr.io/jegork/rusty-gateway:<tag>` (also `latest`),
 pullable without authentication.
 
-The image runs as uid 1000 and ships node 22 with npm, plus uv/uvx, with
+The image runs as uid 1000 and ships node 26 with npm, plus uv/uvx, with
 writable caches at `/var/cache/uv` and `/var/cache/npm`. Reference those in
 `gateway.toml` env blocks. Prefer pre-installing servers over `npx -y` or
 `uvx` at start by layering on the image:
