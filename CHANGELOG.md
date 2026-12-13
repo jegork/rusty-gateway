@@ -19,6 +19,13 @@
 
 * `search_tools` no longer returns input schemas; clients must use `describe_tools` for selected tools
 
+## [0.3.3](https://github.com/jegork/rusty-gateway/compare/v0.3.2...v0.3.3) (2026-12-13)
+
+
+### Bug Fixes
+
+* send login clicks to the pending upstream login ([#14](https://github.com/jegork/rusty-gateway/issues/14)) ([ccf9a66](https://github.com/jegork/rusty-gateway/commit/ccf9a662c6563d063ffc2860f47b71904b9e008a))
+
 ## [0.3.2](https://github.com/jegork/rusty-gateway/compare/v0.3.1...v0.3.2) (2026-12-13)
 
 
