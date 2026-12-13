@@ -31,6 +31,14 @@ func (c *Credentials) config() *oauth2.Config {
 	}
 }
 
+func credentials(cfg *oauth2.Config, tok *oauth2.Token) *Credentials {
+	return &Credentials{
+		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, Scopes: cfg.Scopes,
+		AuthURL: cfg.Endpoint.AuthURL, TokenURL: cfg.Endpoint.TokenURL, AuthStyle: cfg.Endpoint.AuthStyle,
+		Token: tok,
+	}
+}
+
 type Store struct{ db *sql.DB }
 
 func OpenStore(path string) (*Store, error) {

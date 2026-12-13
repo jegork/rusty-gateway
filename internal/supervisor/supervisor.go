@@ -114,6 +114,12 @@ type OAuthProvider interface {
 	Wait(ctx context.Context, id string) error
 }
 
+// ResponseObserver may be implemented by an OAuthProvider's handler to see
+// the answer to every request sent with its token.
+type ResponseObserver interface {
+	ObserveResponse(*http.Request, *http.Response)
+}
+
 func (o *Options) defaults() {
 	if o.PingInterval == 0 {
 		o.PingInterval = 30 * time.Second
@@ -382,6 +388,9 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 				return err
 			}
 			st.OAuthHandler = h
+			if o, ok := h.(ResponseObserver); ok {
+				st.HTTPClient.Transport = observedTransport{base: st.HTTPClient.Transport, observer: o}
+			}
 		}
 		transport = st
 	} else {
@@ -656,6 +665,19 @@ func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Header.Set(k, v)
 	}
 	return http.DefaultTransport.RoundTrip(r)
+}
+
+type observedTransport struct {
+	base     http.RoundTripper
+	observer ResponseObserver
+}
+
+func (t observedTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(r)
+	if err == nil {
+		t.observer.ObserveResponse(r, resp)
+	}
+	return resp, err
 }
 
 func killGroup(pid int) {

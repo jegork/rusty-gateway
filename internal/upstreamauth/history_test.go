@@ -153,7 +153,8 @@ func TestDemandedAuthorizationIsRecordedWithReason(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// unexpired here, unknown to the server: it is sent and answered with a 401
+	// unexpired here, unknown to the server: it is sent and answered with a
+	// 401, and the refresh token is tried before the login is given up
 	err = st.Save(context.Background(), "p/notion", &Credentials{
 		ClientID: "dcr-client", AuthURL: as.srv.URL + "/authorize", TokenURL: as.srv.URL + "/token",
 		Token: &oauth2.Token{AccessToken: "at-secret", RefreshToken: "rt-secret", TokenType: "Bearer", Expiry: time.Now().Add(time.Hour)},
@@ -171,16 +172,17 @@ func TestDemandedAuthorizationIsRecordedWithReason(t *testing.T) {
 	requireParked(t, h)
 
 	ev := requireOneRejection(t, h.store)
-	const want = "upstream demanded a new authorization although a token was sent"
+	const want = "upstream answered 401; refresh refused: HTTP 400"
 	mu.Lock()
 	logged := sb.String()
 	mu.Unlock()
-	if ev.Reason != want || !strings.Contains(logged, want) {
+	if !strings.HasPrefix(ev.Reason, want) || !strings.Contains(ev.Reason, "invalid_grant") || !strings.Contains(logged, want) {
 		t.Errorf("stored reason %q, log:\n%s", ev.Reason, logged)
 	}
 	requireNoSecrets(t, ev.Reason+logged, "at-secret", "rt-secret", "/authorize?")
-	if as.refreshCount() != 0 {
-		t.Errorf("expected no refresh, got %d", as.refreshCount())
+	// x/oauth2 sends a refused refresh twice while it detects the auth style
+	if n := as.refreshCount(); n < 1 || n > 2 {
+		t.Errorf("expected one refresh attempt, got %d requests", n)
 	}
 }
 
@@ -212,25 +214,30 @@ func TestLoginHistorySurvivesReopenAndIgnoresRefreshes(t *testing.T) {
 	browse(t, authURL)
 	waitFor(t, "ready", func() bool { return h.state() == "ready" })
 	waitFor(t, "refreshes", func() bool {
-		h.mgr.mu.Lock()
-		oh := h.mgr.entries["p/notion"].handler
-		h.mgr.mu.Unlock()
-		ts, _ := oh.TokenSource(context.Background())
-		if _, err := ts.Token(); err != nil {
+		if _, err := accessToken(t, h.handler(t)); err != nil {
 			t.Fatal(err)
 		}
 		return as.refreshCount() >= 3
 	})
+	waitFor(t, "login event", func() bool { return len(loginEvents(t, h.store)) > 0 })
 	if evs := loginEvents(t, h.store); len(evs) != 1 || evs[0].Event != "logged_in" || evs[0].Upstream != "p/notion" || evs[0].Reason != "" {
 		t.Fatalf("want exactly one login, got %+v", evs)
 	}
 
-	h.mgr.mu.Lock()
-	e := h.mgr.entries["p/notion"]
-	h.mgr.mu.Unlock()
+	oh, err := h.mgr.Handler("p/notion")
+	if err != nil {
+		t.Fatal(err)
+	}
 	h.sup.Stop()
-	h.mgr.invalidate(e, "first")
-	h.mgr.invalidate(e, "second")
+	as.mu.Lock()
+	as.revoked = true
+	as.mu.Unlock()
+	ts, _ := oh.TokenSource(context.Background())
+	for range 2 {
+		if _, err := ts.Token(); !errors.Is(err, ErrLoginRequired) {
+			t.Fatalf("token of a revoked login: %v", err)
+		}
+	}
 	h.store.Close()
 
 	st, err := OpenStore(path)
@@ -239,7 +246,7 @@ func TestLoginHistorySurvivesReopenAndIgnoresRefreshes(t *testing.T) {
 	}
 	defer st.Close()
 	evs := loginEvents(t, st)
-	if len(evs) != 2 || evs[0].Event != "logged_in" || evs[1].Event != "rejected" || evs[1].Reason != "first" {
+	if len(evs) != 2 || evs[0].Event != "logged_in" || evs[1].Event != "rejected" || !strings.Contains(evs[1].Reason, "invalid_grant") {
 		t.Errorf("after reopen: %+v", evs)
 	}
 }
@@ -292,19 +299,15 @@ func TestUnwritableHistoryBreaksNeitherLoginNorInvalidation(t *testing.T) {
 	}
 	browse(t, authURL)
 	waitFor(t, "ready", func() bool { return h.state() == "ready" })
-	if failures() != 1 {
-		t.Errorf("failed login event not logged once: %d", failures())
-	}
+	waitFor(t, "failed login event in the log", func() bool { return failures() == 1 })
 
-	h.mgr.mu.Lock()
-	e := h.mgr.entries["p/notion"]
-	h.mgr.mu.Unlock()
-	h.mgr.invalidate(e, "test")
+	as.mu.Lock()
+	as.revoked = true
+	as.mu.Unlock()
+	h.call()
 	waitFor(t, "needs_login", func() bool { return h.state() == "needs_login" })
 	if _, err := h.store.Load(context.Background(), "p/notion"); !errors.Is(err, errNotFound) {
 		t.Errorf("credentials should be deleted, got %v", err)
 	}
-	if failures() != 2 {
-		t.Errorf("failed rejection event not logged: %d", failures())
-	}
+	waitFor(t, "failed rejection event in the log", func() bool { return failures() == 2 })
 }
