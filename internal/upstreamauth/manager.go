@@ -29,6 +29,9 @@ const (
 	// a started login stays valid this long; AutoLogin starts a new one
 	// (and logs a new url) when it lapses
 	loginTimeout = time.Hour
+	eventTimeout = 2 * time.Second
+	// the authorization server chooses the text of a reason, so it is bounded
+	maxReasonLen = 300
 )
 
 // ErrLoginRequired is the supervisor's sentinel so the two packages agree.
@@ -160,7 +163,7 @@ func (m *Manager) handlerFor(e *entry, creds *Credentials) sdkauth.OAuthHandler 
 		PreregisteredClient: &oauthex.ClientCredentials{ClientID: creds.ClientID},
 		RedirectURL:         m.publicURL + CallbackPath,
 		AuthorizationCodeFetcher: func(context.Context, *sdkauth.AuthorizationArgs) (*sdkauth.AuthorizationResult, error) {
-			m.invalidate(e)
+			m.invalidate(e, "upstream demanded a new authorization although a token was sent")
 			return nil, ErrLoginRequired
 		},
 		Client:             e.http,
@@ -173,20 +176,39 @@ func (m *Manager) handlerFor(e *entry, creds *Credentials) sdkauth.OAuthHandler 
 	return h
 }
 
-func (m *Manager) invalidate(e *entry) {
+func (m *Manager) invalidate(e *entry, reason string) {
+	if !m.dropCredentials(e) {
+		return
+	}
+	m.log.Warn("upstream credentials rejected, login required again", "upstream", e.up.ID, "reason", reason)
+	if m.OnInvalidate != nil {
+		go m.OnInvalidate(e.up.ID)
+	}
+	m.recordEvent(e.up.ID, eventRejected, reason)
+}
+
+// dropCredentials reports whether there was a login to drop.
+func (m *Manager) dropCredentials(e *entry) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if e.handler == nil {
-		return
+		return false
 	}
 	e.handler = nil
 	e.ready = make(chan struct{})
 	if err := m.store.Delete(context.Background(), e.up.ID); err != nil {
 		m.log.Error("deleting upstream credentials", "upstream", e.up.ID, "err", err)
 	}
-	m.log.Warn("upstream credentials rejected, login required again", "upstream", e.up.ID)
-	if m.OnInvalidate != nil {
-		go m.OnInvalidate(e.up.ID)
+	return true
+}
+
+// recordEvent must not be called with m.mu held: a slow disk would then stall
+// every upstream over a history row.
+func (m *Manager) recordEvent(id, event, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), eventTimeout)
+	defer cancel()
+	if err := m.store.recordEvent(ctx, id, event, reason); err != nil {
+		m.log.Error("recording upstream login event", "upstream", id, "event", event, "err", err)
 	}
 }
 
@@ -211,13 +233,14 @@ func (p *persistingSource) Token() (*oauth2.Token, error) {
 		if !loginDead(err) {
 			return nil, err
 		}
+		reason := p.refusalReason(err)
 		var re *oauth2.RetrieveError
 		if errors.As(err, &re) && clientRejected(re.ErrorCode) && p.e.up.Preregistered != nil {
 			p.m.log.Error("authorization server rejected the configured client; check oauth_client_id and oauth_client_secret_env",
-				"upstream", p.e.up.ID, "client_id", p.cfg.ClientID, "err", err)
+				"upstream", p.e.up.ID, "client_id", p.cfg.ClientID, "reason", reason)
 		}
-		p.m.invalidate(p.e)
-		return nil, fmt.Errorf("%w: refresh rejected: %v", ErrLoginRequired, err)
+		p.m.invalidate(p.e, reason)
+		return nil, fmt.Errorf("%w: %s", ErrLoginRequired, reason)
 	}
 	p.mu.Lock()
 	changed := p.last == nil || tok.AccessToken != p.last.AccessToken || tok.RefreshToken != p.last.RefreshToken
@@ -234,6 +257,46 @@ func (p *persistingSource) Token() (*oauth2.Token, error) {
 		}
 	}
 	return tok, nil
+}
+
+// refusalReason describes an error that loginDead accepted. It never uses
+// RetrieveError.Error(), which can carry the raw response body.
+func (p *persistingSource) refusalReason(err error) string {
+	var re *oauth2.RetrieveError
+	if !errors.As(err, &re) {
+		return "token expired and refresh token is not set"
+	}
+	reason := "refresh refused:"
+	if re.Response != nil {
+		reason += fmt.Sprintf(" HTTP %d", re.Response.StatusCode)
+	}
+	if re.ErrorCode == "" {
+		return reason + ", no OAuth error code"
+	}
+	reason += fmt.Sprintf(" %q", p.redact(re.ErrorCode))
+	if re.ErrorDescription != "" {
+		reason += fmt.Sprintf(" %q", p.redact(re.ErrorDescription))
+	}
+	if len(reason) > maxReasonLen {
+		reason = strings.ToValidUTF8(reason[:maxReasonLen], "")
+	}
+	return reason
+}
+
+// redact removes our own secrets in case the server echoes them back.
+func (p *persistingSource) redact(s string) string {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	secrets := []string{p.cfg.ClientSecret}
+	if p.last != nil {
+		secrets = append(secrets, p.last.AccessToken, p.last.RefreshToken)
+	}
+	for _, secret := range secrets {
+		if secret != "" {
+			s = strings.ReplaceAll(s, secret, "[redacted]")
+		}
+	}
+	return s
 }
 
 // x/oauth2 returns this as a plain error, not a RetrieveError
@@ -387,6 +450,7 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 			if err := m.store.Save(ctx, id, creds); err != nil {
 				return nil, err
 			}
+			m.recordEvent(id, eventLoggedIn, "")
 			return m.persisting(e, cfg, cfg.TokenSource(ctx, tok), tok), nil
 		},
 	}
