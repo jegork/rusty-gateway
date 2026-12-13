@@ -56,6 +56,8 @@ type Manager struct {
 	store     *Store
 	log       *slog.Logger
 	http      *http.Client
+	// loginTimeout is a field so tests can let a login lapse
+	loginTimeout time.Duration
 	// OnInvalidate is called when stored credentials are found to be dead,
 	// so the supervisor can drop the session and show needs_login.
 	OnInvalidate func(id string)
@@ -73,10 +75,15 @@ type entry struct {
 	login *login        // nil until credentials exist
 	ready chan struct{} // closed when login becomes non-nil
 
-	// pending interactive login, if any
-	loginState string
-	loginURL   string
-	code       chan sdkauth.AuthorizationResult
+	pending *pendingLogin // interactive login, if any
+}
+
+type pendingLogin struct {
+	code    chan sdkauth.AuthorizationResult
+	started chan struct{} // closed once url or err is set
+	state   string
+	url     string
+	err     error
 }
 
 // Managed reports whether id is an oauth upstream.
@@ -92,8 +99,8 @@ func (m *Manager) Managed(id string) bool {
 func (m *Manager) PendingLogin(id string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if e, ok := m.entries[id]; ok && e.code != nil {
-		return e.loginURL
+	if e, ok := m.entries[id]; ok && e.pending != nil {
+		return e.pending.url
 	}
 	return ""
 }
@@ -101,8 +108,9 @@ func (m *Manager) PendingLogin(id string) string {
 func New(publicURL string, store *Store, upstreams []Upstream, log *slog.Logger) (*Manager, error) {
 	m := &Manager{
 		publicURL: publicURL, store: store, log: log,
-		http:    &http.Client{Timeout: 30 * time.Second},
-		entries: map[string]*entry{},
+		http:         &http.Client{Timeout: 30 * time.Second},
+		loginTimeout: loginTimeout,
+		entries:      map[string]*entry{},
 	}
 	for _, up := range upstreams {
 		e := &entry{up: up, http: upstreamClient(m.http, up), ready: make(chan struct{})}
@@ -249,13 +257,13 @@ func (m *Manager) autoLogin(ctx context.Context, e *entry) {
 			m.log.Error("could not start upstream login; retry via the login endpoint", "upstream", e.up.ID, "err", err)
 			return
 		}
-		m.log.Warn("upstream needs login: open this url in a browser", "upstream", e.up.ID, "url", u, "valid_for", loginTimeout.String())
+		m.log.Warn("upstream needs login: open this url in a browser", "upstream", e.up.ID, "url", u, "valid_for", m.loginTimeout.String())
 		select {
 		case <-ready:
 			return
 		case <-ctx.Done():
 			return
-		case <-time.After(loginTimeout + time.Second):
+		case <-time.After(m.loginTimeout + time.Second):
 		}
 	}
 }
@@ -280,41 +288,54 @@ func (m *Manager) CheckpointDaily(ctx context.Context) {
 // and returns the URL the user must open. The flow completes when the
 // authorization server redirects to CallbackPath. It also serves as
 // re-authorization for an upstream that already has credentials, for
-// example to grant scopes added on the provider's side.
+// example to grant scopes added on the provider's side. While a login is
+// pending, every call returns that login's URL.
 func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 	m.mu.Lock()
 	e, ok := m.entries[id]
-	if ok && e.code != nil {
-		m.mu.Unlock()
-		return "", errors.New("a login is already in progress")
-	}
-	if ok {
-		e.code = make(chan sdkauth.AuthorizationResult, 1)
-	}
-	m.mu.Unlock()
 	if !ok {
+		m.mu.Unlock()
 		return "", fmt.Errorf("%s: not an oauth upstream", id)
 	}
+	p := e.pending
+	if p == nil {
+		p = &pendingLogin{code: make(chan sdkauth.AuthorizationResult, 1), started: make(chan struct{})}
+		e.pending = p
+		// not bound to ctx: a caller that leaves must not fail the others
+		go m.runLogin(e, p)
+	}
+	m.mu.Unlock()
+	select {
+	case <-p.started:
+		return p.url, p.err
+	case <-ctx.Done():
+		return "", ctx.Err()
+	}
+}
+
+func (m *Manager) runLogin(e *entry, p *pendingLogin) {
+	ctx, cancel := context.WithTimeout(context.Background(), m.loginTimeout)
+	defer cancel()
 
 	// the sdk needs the server's 401 challenge to discover its authorization server
 	probe, err := http.NewRequestWithContext(ctx, http.MethodPost, e.up.URL, nil)
 	if err != nil {
-		return "", err
+		m.endLogin(e, p, err)
+		return
 	}
 	probe.Header.Set("Content-Type", "application/json")
 	probe.Header.Set("Accept", "application/json, text/event-stream")
 	resp, err := e.http.Do(probe)
 	if err != nil {
-		m.clearLogin(e)
-		return "", fmt.Errorf("probe %s: %w", e.up.URL, err)
+		m.endLogin(e, p, fmt.Errorf("probe %s: %w", e.up.URL, err))
+		return
 	}
 	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden {
 		resp.Body.Close()
-		m.clearLogin(e)
-		return "", fmt.Errorf("probe %s: expected 401, got %d", e.up.URL, resp.StatusCode)
+		m.endLogin(e, p, fmt.Errorf("probe %s: expected 401, got %d", e.up.URL, resp.StatusCode))
+		return
 	}
 
-	urlCh := make(chan string, 1)
 	var creds *Credentials // set by a successful code exchange
 	cfg := &sdkauth.AuthorizationCodeHandlerConfig{
 		RedirectURL:         m.publicURL + CallbackPath,
@@ -326,12 +347,11 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 				return nil, err
 			}
 			m.mu.Lock()
-			e.loginState = u.Query().Get("state")
-			e.loginURL = args.URL
+			p.state, p.url = u.Query().Get("state"), args.URL
 			m.mu.Unlock()
-			urlCh <- args.URL
+			close(p.started)
 			select {
-			case res := <-e.code:
+			case res := <-p.code:
 				return &res, nil
 			case <-ctx.Done():
 				return nil, ctx.Err()
@@ -354,54 +374,42 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 	h, err := sdkauth.NewAuthorizationCodeHandler(cfg)
 	if err != nil {
 		resp.Body.Close()
-		m.clearLogin(e)
-		return "", err
+		m.endLogin(e, p, err)
+		return
 	}
 
-	loginCtx, cancel := context.WithTimeout(context.Background(), loginTimeout)
-	go func() {
-		defer cancel()
-		defer m.clearLogin(e)
-		err := h.Authorize(loginCtx, probe, resp)
-		if err == nil && creds == nil {
-			// the sdk ignores a 403 that does not ask for authorization
-			err = errors.New("upstream did not ask for a login")
-		}
-		var replaced bool
-		if err == nil {
-			replaced, err = m.install(e, creds)
-		}
-		if err != nil {
-			m.log.Error("upstream login failed", "upstream", id, "err", err)
-			select {
-			case urlCh <- "":
-			default:
-			}
-			return
-		}
-		m.log.Info("upstream login complete", "upstream", id, "replaced_existing", replaced)
-		m.recordEvent(id, eventLoggedIn, "")
-		if replaced && m.OnLogin != nil {
-			m.OnLogin(id)
-		}
-	}()
-
-	select {
-	case u := <-urlCh:
-		if u == "" {
-			return "", errors.New("authorization could not be started; see log")
-		}
-		return u, nil
-	case <-ctx.Done():
-		cancel()
-		return "", ctx.Err()
+	err = h.Authorize(ctx, probe, resp)
+	if err == nil && creds == nil {
+		// the sdk ignores a 403 that does not ask for authorization
+		err = errors.New("upstream did not ask for a login")
+	}
+	var replaced bool
+	if err == nil {
+		replaced, err = m.install(e, creds)
+	}
+	m.endLogin(e, p, errors.New("authorization could not be started; see log"))
+	id := e.up.ID
+	if err != nil {
+		m.log.Error("upstream login failed", "upstream", id, "err", err)
+		return
+	}
+	m.log.Info("upstream login complete", "upstream", id, "replaced_existing", replaced)
+	m.recordEvent(id, eventLoggedIn, "")
+	if replaced && m.OnLogin != nil {
+		m.OnLogin(id)
 	}
 }
 
-func (m *Manager) clearLogin(e *entry) {
+// endLogin makes room for the next login; startErr goes to the callers still
+// waiting for p's url, if it never got one.
+func (m *Manager) endLogin(e *entry, p *pendingLogin, startErr error) {
 	m.mu.Lock()
-	e.code, e.loginState, e.loginURL = nil, "", ""
-	m.mu.Unlock()
+	defer m.mu.Unlock()
+	e.pending = nil
+	if p.url == "" {
+		p.err = startErr
+		close(p.started)
+	}
 }
 
 // CallbackHandler receives the authorization server's redirect.
@@ -410,10 +418,11 @@ func (m *Manager) CallbackHandler() http.Handler {
 		q := r.URL.Query()
 		state := q.Get("state")
 		m.mu.Lock()
-		var target *entry
+		var target *pendingLogin
+		var id string
 		for _, e := range m.entries {
-			if e.code != nil && state != "" && e.loginState == state {
-				target = e
+			if e.pending != nil && state != "" && e.pending.state == state {
+				target, id = e.pending, e.up.ID
 				break
 			}
 		}
@@ -431,7 +440,7 @@ func (m *Manager) CallbackHandler() http.Handler {
 		default:
 		}
 		w.Header().Set("Content-Type", "text/plain")
-		fmt.Fprintf(w, "login for %s received, you can close this tab\n", target.up.ID)
+		fmt.Fprintf(w, "login for %s received, you can close this tab\n", id)
 	})
 }
 

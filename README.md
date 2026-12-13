@@ -358,8 +358,9 @@ login itself and logs the URL to open:
 "msg":"upstream needs login: open this url in a browser","upstream":"personal/notion","url":"https://mcp.notion.com/authorize?..."
 ```
 
-The URL is valid for an hour; a fresh one is logged when it lapses, or on
-demand with your gateway bearer:
+The URL is valid for an hour; a fresh one is logged when it lapses. The
+dashboard's login link and this endpoint lead to the waiting login, or start
+one if there is none:
 
 ```sh
 curl -H "Authorization: Bearer $GATEWAY_STATIC_TOKEN" \

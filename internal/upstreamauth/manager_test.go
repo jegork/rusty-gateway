@@ -50,6 +50,10 @@ type fakeAS struct {
 	refuse string
 	// scopeChallenge makes /mcp answer 403 insufficient_scope to authorized requests
 	scopeChallenge bool
+	// holdRegister, when set, stalls client registration until it is closed
+	holdRegister chan struct{}
+	// registerErr makes client registration fail
+	registerErr bool
 }
 
 func newFakeAS(t *testing.T) *fakeAS {
@@ -81,7 +85,15 @@ func newFakeAS(t *testing.T) *fakeAS {
 		f.mu.Lock()
 		f.clients++
 		id := fmt.Sprintf("dcr-client-%d", f.clients)
+		hold, fail := f.holdRegister, f.registerErr
 		f.mu.Unlock()
+		if hold != nil {
+			<-hold
+		}
+		if fail {
+			http.Error(w, "down", http.StatusServiceUnavailable)
+			return
+		}
 		var md map[string]any
 		json.NewDecoder(r.Body).Decode(&md)
 		md["client_id"] = id
@@ -297,8 +309,8 @@ func TestLoginThenConnectThenRestartWithoutLogin(t *testing.T) {
 	if !strings.HasPrefix(authURL, as.srv.URL+"/authorize") {
 		t.Fatalf("unexpected auth url %s", authURL)
 	}
-	if _, err := h.mgr.StartLogin(context.Background(), "p/notion"); err == nil {
-		t.Error("second concurrent login should be refused")
+	if again, err := h.mgr.StartLogin(context.Background(), "p/notion"); err != nil || again != authURL {
+		t.Errorf("second click should join the pending login: %v", err)
 	}
 	browse(t, authURL)
 	waitFor(t, "ready", func() bool { return h.state() == "ready" })
