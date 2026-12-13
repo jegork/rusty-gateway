@@ -1,6 +1,7 @@
 package upstreamauth
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
 	"encoding/hex"
@@ -43,6 +44,12 @@ type fakeAS struct {
 	refreshErr string
 	// tokenStatus, when set, makes the token endpoint answer with this bare status
 	tokenStatus int
+	// noRefreshToken makes the token endpoint issue access tokens only
+	noRefreshToken bool
+	// refuse, when set, makes /mcp answer 401 to any request whose body contains it
+	refuse string
+	// scopeChallenge makes /mcp answer 403 insufficient_scope to authorized requests
+	scopeChallenge bool
 }
 
 func newFakeAS(t *testing.T) *fakeAS {
@@ -125,14 +132,27 @@ func newFakeAS(t *testing.T) *fakeAS {
 		f.access[at] = time.Now().Add(f.tokenTTL)
 		f.refresh[rt] = true
 		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{"access_token": at, "refresh_token": rt, "token_type": "Bearer", "expires_in": int(f.tokenTTL.Seconds())})
+		res := map[string]any{"access_token": at, "refresh_token": rt, "token_type": "Bearer", "expires_in": int(f.tokenTTL.Seconds())}
+		if f.noRefreshToken {
+			delete(res, "refresh_token")
+		}
+		json.NewEncoder(w).Encode(res)
 	})
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		tok := strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
 		f.mu.Lock()
 		exp, ok := f.access[tok]
 		ok = ok && !f.revoked && time.Now().Before(exp)
+		refuse, scopeChallenge := f.refuse, f.scopeChallenge
 		f.mu.Unlock()
+		body, _ := io.ReadAll(r.Body)
+		r.Body = io.NopCloser(bytes.NewReader(body))
+		ok = ok && (refuse == "" || !bytes.Contains(body, []byte(refuse)))
+		if ok && scopeChallenge {
+			w.Header().Set("WWW-Authenticate", `Bearer error="insufficient_scope", scope="admin", resource_metadata="`+f.srv.URL+`/.well-known/oauth-protected-resource/mcp"`)
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
 		if !ok {
 			w.Header().Set("WWW-Authenticate", `Bearer resource_metadata="`+f.srv.URL+`/.well-known/oauth-protected-resource/mcp"`)
 			http.Error(w, "unauthorized", http.StatusUnauthorized)

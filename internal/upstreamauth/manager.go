@@ -29,6 +29,9 @@ const (
 	// a started login stays valid this long; AutoLogin starts a new one
 	// (and logs a new url) when it lapses
 	loginTimeout = time.Hour
+	eventTimeout = 2 * time.Second
+	// the authorization server chooses the text of a reason, so it is bounded
+	maxReasonLen = 300
 )
 
 // ErrLoginRequired is the supervisor's sentinel so the two packages agree.
@@ -65,10 +68,10 @@ type Manager struct {
 }
 
 type entry struct {
-	up      Upstream
-	http    *http.Client
-	handler sdkauth.OAuthHandler // nil until credentials exist
-	ready   chan struct{}        // closed when handler becomes non-nil
+	up    Upstream
+	http  *http.Client
+	login *login        // nil until credentials exist
+	ready chan struct{} // closed when login becomes non-nil
 
 	// pending interactive login, if any
 	loginState string
@@ -106,7 +109,7 @@ func New(publicURL string, store *Store, upstreams []Upstream, log *slog.Logger)
 		creds, err := store.Load(context.Background(), up.ID)
 		switch {
 		case err == nil:
-			e.handler = m.handlerFor(e, creds)
+			e.login = m.newLogin(e, creds)
 			close(e.ready)
 			log.Info("upstream oauth credentials loaded", "upstream", up.ID)
 		case errors.Is(err, errNotFound):
@@ -127,10 +130,10 @@ func (m *Manager) Handler(id string) (sdkauth.OAuthHandler, error) {
 	if !ok {
 		return nil, fmt.Errorf("%s: not an oauth upstream", id)
 	}
-	if e.handler == nil {
+	if e.login == nil {
 		return nil, ErrLoginRequired
 	}
-	return e.handler, nil
+	return e.login, nil
 }
 
 // Wait implements supervisor.OAuthProvider: it blocks until credentials for
@@ -150,115 +153,70 @@ func (m *Manager) Wait(ctx context.Context, id string) error {
 	}
 }
 
-// handlerFor builds a handler that only ever refreshes; if the server demands
-// a new authorization the stored credentials are dropped and the upstream
-// goes back to needing an interactive login.
-func (m *Manager) handlerFor(e *entry, creds *Credentials) sdkauth.OAuthHandler {
-	cfg := creds.config()
-	refreshCtx := context.WithValue(context.Background(), oauth2.HTTPClient, e.http)
-	h, err := sdkauth.NewAuthorizationCodeHandler(&sdkauth.AuthorizationCodeHandlerConfig{
-		PreregisteredClient: &oauthex.ClientCredentials{ClientID: creds.ClientID},
-		RedirectURL:         m.publicURL + CallbackPath,
-		AuthorizationCodeFetcher: func(context.Context, *sdkauth.AuthorizationArgs) (*sdkauth.AuthorizationResult, error) {
-			m.invalidate(e)
-			return nil, ErrLoginRequired
-		},
-		Client:             e.http,
-		InitialTokenSource: m.persisting(e, cfg, cfg.TokenSource(refreshCtx, creds.Token), creds.Token),
-	})
-	if err != nil {
-		// config is static, so this is a programming error
-		panic(err)
-	}
-	return h
-}
-
-func (m *Manager) invalidate(e *entry) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	if e.handler == nil {
+func (m *Manager) invalidate(l *login, reason string) {
+	if !m.dropCredentials(l) {
 		return
 	}
-	e.handler = nil
+	id := l.e.up.ID
+	m.log.Warn("upstream credentials rejected, login required again", "upstream", id, "reason", reason)
+	if m.OnInvalidate != nil {
+		go m.OnInvalidate(id)
+	}
+	m.recordEvent(id, eventRejected, reason)
+}
+
+// dropCredentials reports whether l was the current login and is now gone.
+func (m *Manager) dropCredentials(l *login) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	e := l.e
+	if e.login != l {
+		return false
+	}
+	e.login = nil
 	e.ready = make(chan struct{})
 	if err := m.store.Delete(context.Background(), e.up.ID); err != nil {
 		m.log.Error("deleting upstream credentials", "upstream", e.up.ID, "err", err)
 	}
-	m.log.Warn("upstream credentials rejected, login required again", "upstream", e.up.ID)
-	if m.OnInvalidate != nil {
-		go m.OnInvalidate(e.up.ID)
+	return true
+}
+
+// saveRenewed stores l's token unless a newer login took its place. The lock
+// is held across the write so the two cannot interleave.
+func (m *Manager) saveRenewed(l *login) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if l.e.login != l {
+		return nil
 	}
+	return m.store.Save(context.Background(), l.e.up.ID, credentials(l.cfg, l.tok))
 }
 
-// persisting wraps a token source so refreshed tokens are written back and
-// a rejected refresh token sends the upstream back to needing a login.
-func (m *Manager) persisting(e *entry, cfg *oauth2.Config, inner oauth2.TokenSource, last *oauth2.Token) oauth2.TokenSource {
-	return &persistingSource{m: m, e: e, cfg: cfg, inner: inner, last: last}
-}
-
-type persistingSource struct {
-	m     *Manager
-	e     *entry
-	cfg   *oauth2.Config
-	inner oauth2.TokenSource
-	mu    sync.Mutex
-	last  *oauth2.Token
-}
-
-func (p *persistingSource) Token() (*oauth2.Token, error) {
-	tok, err := p.inner.Token()
-	if err != nil {
-		if !loginDead(err) {
-			return nil, err
-		}
-		var re *oauth2.RetrieveError
-		if errors.As(err, &re) && clientRejected(re.ErrorCode) && p.e.up.Preregistered != nil {
-			p.m.log.Error("authorization server rejected the configured client; check oauth_client_id and oauth_client_secret_env",
-				"upstream", p.e.up.ID, "client_id", p.cfg.ClientID, "err", err)
-		}
-		p.m.invalidate(p.e)
-		return nil, fmt.Errorf("%w: refresh rejected: %v", ErrLoginRequired, err)
+// install stores a completed login and makes it the current one, reporting
+// whether it replaced another.
+func (m *Manager) install(e *entry, creds *Credentials) (replaced bool, err error) {
+	l := m.newLogin(e, creds)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.store.Save(context.Background(), e.up.ID, creds); err != nil {
+		return false, err
 	}
-	p.mu.Lock()
-	changed := p.last == nil || tok.AccessToken != p.last.AccessToken || tok.RefreshToken != p.last.RefreshToken
-	p.last = tok
-	p.mu.Unlock()
-	if changed {
-		creds := &Credentials{
-			ClientID: p.cfg.ClientID, ClientSecret: p.cfg.ClientSecret, Scopes: p.cfg.Scopes,
-			AuthURL: p.cfg.Endpoint.AuthURL, TokenURL: p.cfg.Endpoint.TokenURL, AuthStyle: p.cfg.Endpoint.AuthStyle,
-			Token: tok,
-		}
-		if err := p.m.store.Save(context.Background(), p.e.up.ID, creds); err != nil {
-			p.m.log.Error("saving refreshed upstream token", "upstream", p.e.up.ID, "err", err)
-		}
+	replaced = e.login != nil
+	e.login = l
+	if !replaced {
+		close(e.ready)
 	}
-	return tok, nil
+	return replaced, nil
 }
 
-// x/oauth2 returns this as a plain error, not a RetrieveError
-const errNoRefreshToken = "oauth2: token expired and refresh token is not set"
-
-// loginDead reports whether a refresh failure means only a new login can
-// help. A dead grant (invalid_grant, or a 400/401 from a server that does not
-// label its errors), a client the server no longer accepts, and an expired
-// token with nothing to refresh it all qualify; a token endpoint that is down
-// or failing (5xx, network) does not, so the credentials are kept.
-func loginDead(err error) bool {
-	var re *oauth2.RetrieveError
-	if errors.As(err, &re) {
-		if re.ErrorCode == "invalid_grant" || clientRejected(re.ErrorCode) {
-			return true
-		}
-		return re.ErrorCode == "" && re.Response != nil && (re.Response.StatusCode == 400 || re.Response.StatusCode == 401)
+// recordEvent must not be called with m.mu held: a slow disk would then stall
+// every upstream over a history row.
+func (m *Manager) recordEvent(id, event, reason string) {
+	ctx, cancel := context.WithTimeout(context.Background(), eventTimeout)
+	defer cancel()
+	if err := m.store.recordEvent(ctx, id, event, reason); err != nil {
+		m.log.Error("recording upstream login event", "upstream", id, "event", event, "err", err)
 	}
-	return err.Error() == errNoRefreshToken
-}
-
-// clientRejected covers a client the server deleted or no longer lets refresh;
-// a fresh login registers a new one unless the client is preregistered.
-func clientRejected(code string) bool {
-	return code == "invalid_client" || code == "unauthorized_client"
 }
 
 // AutoLogin starts a login for every upstream without credentials and logs
@@ -268,7 +226,7 @@ func (m *Manager) AutoLogin(ctx context.Context) {
 	m.mu.Lock()
 	var pending []*entry
 	for _, e := range m.entries {
-		if e.handler == nil {
+		if e.login == nil {
 			pending = append(pending, e)
 		}
 	}
@@ -357,6 +315,7 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 	}
 
 	urlCh := make(chan string, 1)
+	var creds *Credentials // set by a successful code exchange
 	cfg := &sdkauth.AuthorizationCodeHandlerConfig{
 		RedirectURL:         m.publicURL + CallbackPath,
 		RequestRefreshToken: true,
@@ -378,16 +337,9 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 				return nil, ctx.Err()
 			}
 		},
-		NewTokenSource: func(ctx context.Context, cfg *oauth2.Config, tok *oauth2.Token) (oauth2.TokenSource, error) {
-			creds := &Credentials{
-				ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, Scopes: cfg.Scopes,
-				AuthURL: cfg.Endpoint.AuthURL, TokenURL: cfg.Endpoint.TokenURL, AuthStyle: cfg.Endpoint.AuthStyle,
-				Token: tok,
-			}
-			if err := m.store.Save(ctx, id, creds); err != nil {
-				return nil, err
-			}
-			return m.persisting(e, cfg, cfg.TokenSource(ctx, tok), tok), nil
+		NewTokenSource: func(_ context.Context, cfg *oauth2.Config, tok *oauth2.Token) (oauth2.TokenSource, error) {
+			creds = credentials(cfg, tok)
+			return oauth2.StaticTokenSource(tok), nil
 		},
 	}
 	if e.up.Preregistered != nil {
@@ -410,7 +362,16 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 	go func() {
 		defer cancel()
 		defer m.clearLogin(e)
-		if err := h.Authorize(loginCtx, probe, resp); err != nil {
+		err := h.Authorize(loginCtx, probe, resp)
+		if err == nil && creds == nil {
+			// the sdk ignores a 403 that does not ask for authorization
+			err = errors.New("upstream did not ask for a login")
+		}
+		var replaced bool
+		if err == nil {
+			replaced, err = m.install(e, creds)
+		}
+		if err != nil {
 			m.log.Error("upstream login failed", "upstream", id, "err", err)
 			select {
 			case urlCh <- "":
@@ -418,14 +379,8 @@ func (m *Manager) StartLogin(ctx context.Context, id string) (string, error) {
 			}
 			return
 		}
-		m.mu.Lock()
-		replaced := e.handler != nil
-		e.handler = h
-		if !replaced {
-			close(e.ready)
-		}
-		m.mu.Unlock()
 		m.log.Info("upstream login complete", "upstream", id, "replaced_existing", replaced)
+		m.recordEvent(id, eventLoggedIn, "")
 		if replaced && m.OnLogin != nil {
 			m.OnLogin(id)
 		}

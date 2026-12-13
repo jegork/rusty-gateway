@@ -376,7 +376,17 @@ gateway's client (`invalid_client`, `unauthorized_client`), or the access
 token expires with no refresh token, the stored credentials are dropped and
 the upstream returns to `needs_login`; the next login registers a new client.
 A token endpoint that is down only delays the upstream and keeps the
-credentials. Client registration uses the gateway's own client
+credentials. Each completed login and each dropped one, with the reason, is
+also kept in `state.db`:
+
+```sh
+sqlite3 state.db "SELECT datetime(time/1000, 'unixepoch'), upstream, event, reason FROM upstream_login_events ORDER BY time"
+```
+
+The container image has no `sqlite3`; copy `state.db` together with
+`state.db-wal` and query the copy.
+
+Client registration uses the gateway's own client
 metadata document at `/oauth/client.json`, with dynamic registration as
 fallback; `oauth_client_id` and `oauth_client_secret_env` cover servers that
 require a pre-registered client.

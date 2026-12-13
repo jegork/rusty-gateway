@@ -31,6 +31,14 @@ func (c *Credentials) config() *oauth2.Config {
 	}
 }
 
+func credentials(cfg *oauth2.Config, tok *oauth2.Token) *Credentials {
+	return &Credentials{
+		ClientID: cfg.ClientID, ClientSecret: cfg.ClientSecret, Scopes: cfg.Scopes,
+		AuthURL: cfg.Endpoint.AuthURL, TokenURL: cfg.Endpoint.TokenURL, AuthStyle: cfg.Endpoint.AuthStyle,
+		Token: tok,
+	}
+}
+
 type Store struct{ db *sql.DB }
 
 func OpenStore(path string) (*Store, error) {
@@ -40,7 +48,9 @@ func OpenStore(path string) (*Store, error) {
 	}
 	db.SetMaxOpenConns(1)
 	if _, err := db.Exec(`CREATE TABLE IF NOT EXISTS upstream_oauth (
-		id TEXT PRIMARY KEY, credentials TEXT NOT NULL, updated_at INTEGER NOT NULL)`); err != nil {
+		id TEXT PRIMARY KEY, credentials TEXT NOT NULL, updated_at INTEGER NOT NULL);
+		CREATE TABLE IF NOT EXISTS upstream_login_events (
+		time INTEGER NOT NULL, upstream TEXT NOT NULL, event TEXT NOT NULL, reason TEXT NOT NULL)`); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -86,5 +96,16 @@ func (s *Store) Checkpoint(ctx context.Context) error {
 
 func (s *Store) Delete(ctx context.Context, id string) error {
 	_, err := s.db.ExecContext(ctx, "DELETE FROM upstream_oauth WHERE id = ?", id)
+	return err
+}
+
+const (
+	eventLoggedIn = "logged_in"
+	eventRejected = "rejected"
+)
+
+func (s *Store) recordEvent(ctx context.Context, id, event, reason string) error {
+	_, err := s.db.ExecContext(ctx, "INSERT INTO upstream_login_events (time, upstream, event, reason) VALUES (?, ?, ?, ?)",
+		time.Now().UnixMilli(), id, event, reason)
 	return err
 }
