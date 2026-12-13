@@ -150,7 +150,8 @@ be available. Pinned native tools follow the same execution path.
 Upgrading from the earlier `search` contract: search results no longer
 include `inputSchema`; load selected schemas with `describe_tools`.
 Reconnect clients to refresh their advertised tool list. `full` and
-`connector` are unchanged.
+`connector` keep their tool sets, except that both also expose `list_tools`
+when [code mode](#code-mode) is enabled.
 
 Meta-tool calls go through the same dispatcher, so limits, timeouts, the
 breaker and the audit log apply, and audit rows record the resolved server
