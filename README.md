@@ -150,7 +150,8 @@ be available. Pinned native tools follow the same execution path.
 Upgrading from the earlier `search` contract: search results no longer
 include `inputSchema`; load selected schemas with `describe_tools`.
 Reconnect clients to refresh their advertised tool list. `full` and
-`connector` are unchanged.
+`connector` keep their tool sets, except that both also expose `list_tools`
+when [code mode](#code-mode) is enabled.
 
 Meta-tool calls go through the same dispatcher, so limits, timeouts, the
 breaker and the audit log apply, and audit rows record the resolved server
@@ -460,6 +461,52 @@ access with a Tunnel or firewall rules as well.
 
 See [Cloudflare Managed OAuth](https://developers.cloudflare.com/cloudflare-one/access-controls/applications/http-apps/managed-oauth/)
 for client prerequisites, redirect allowlists, and refresh-token settings.
+
+#### Session length
+
+**Grant session duration** in the Managed OAuth settings controls how long a
+client's refresh token stays valid. Its "Same as session duration" option
+follows the Access application session, which defaults to 24 hours, so clients
+ask for a new login about once a day. Set it to one or two weeks, for example
+`336h`, and leave **Access token lifetime** at its 15-minute default. Access
+evaluates its policies again on every refresh. Reconnect existing clients once
+after changing the setting.
+
+#### Adding a client
+
+Cloudflare rejects registration for any redirect URI missing from **Allowed
+redirect URIs**. Add the URI of each new client application there first. If a
+client reports that automatic registration failed, check this list.
+
+#### Gemini
+
+As of December 2026, automatic registration from the Gemini web app fails
+against Managed OAuth even when its redirect URI is allowed. The cause is
+unknown. Register a client by hand instead:
+
+1. In Gemini's custom connector dialog, click **Copy redirect URI**. Add that
+   URI to **Allowed redirect URIs** in Cloudflare.
+2. Register a client with the same URI. Use `client_secret_post`, because
+   Gemini was reported to fail with a `client_secret_basic` client.
+
+   ```sh
+   curl -s -X POST https://your-team.cloudflareaccess.com/cdn-cgi/access/oauth/registration \
+     -H 'content-type: application/json' \
+     -d '{
+       "client_name": "Gemini",
+       "redirect_uris": ["<redirect URI from Gemini>"],
+       "grant_types": ["authorization_code", "refresh_token"],
+       "response_types": ["code"],
+       "token_endpoint_auth_method": "client_secret_post"
+     }'
+   ```
+
+3. Enter the returned `client_id` and `client_secret` in the dialog, with the
+   namespace URL such as `https://gw.example/mcp/personal` as the server URL.
+
+One namespace connected this way in testing. Gemini then rejected a second
+namespace on the same hostname with "Verify the URL and try again", for a
+reason not yet known.
 
 ## Process model
 
