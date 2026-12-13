@@ -376,11 +376,12 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 	opts := u.sup.opts
 	var transport mcp.Transport
 	var cmd *exec.Cmd
+	sessionLost := make(chan struct{}, 1)
 	if u.spec.Remote() {
 		log.Debug("connecting upstream", "url", u.spec.URL, "headers", slices.Sorted(maps.Keys(u.spec.Headers)))
 		st := &mcp.StreamableClientTransport{
 			Endpoint:   u.spec.URL,
-			HTTPClient: &http.Client{Transport: headerTransport{headers: u.spec.Headers}},
+			HTTPClient: &http.Client{Transport: headerTransport{headers: u.spec.Headers, sessionLost: sessionLost}},
 		}
 		if u.spec.OAuth {
 			h, err := u.awaitOAuth(ctx, log, onReady)
@@ -473,6 +474,9 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 		case err := <-exited:
 			killGroup(pid)
 			return fmt.Errorf("process exited: %w", errors.Join(err, errors.New("unexpected exit")))
+		case <-sessionLost:
+			u.shutdown(sess, pid)
+			return errors.New("upstream no longer knows the session")
 		case <-ticker.C:
 			pctx, cancel := context.WithTimeout(ctx, opts.PingInterval)
 			err := sess.Ping(pctx, nil)
@@ -483,9 +487,9 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 			case ctx.Err() != nil:
 			case !pinged && pingUnsupported(err):
 				// a server that rejects the very first ping does not implement
-				// it (notion answers http 404, others method-not-found). the sdk
-				// may already have torn the session down on a 404, so remember
-				// it for the next session rather than only for this one
+				// it (notion answers http 404, others method-not-found). a 404
+				// may also have ended the session, so remember it for the next
+				// session rather than only for this one
 				u.mu.Lock()
 				u.pingBroken = true
 				u.mu.Unlock()
@@ -509,14 +513,16 @@ func (u *Upstream) runOnce(ctx context.Context, log *slog.Logger, onReady func()
 }
 
 // pingUnsupported recognises the two ways pre-2026 servers say "no such
-// method": a json-rpc method-not-found, or an http 404 which the sdk reports
-// as a missing session. Anything else (auth, network) is a real failure.
+// method": a json-rpc method-not-found, or an http 404, which the sdk reports
+// as a missing session or by its status text. Anything else (auth, network) is
+// a real failure.
 func pingUnsupported(err error) bool {
 	var je *jsonrpc.Error
 	if errors.As(err, &je) && je.Code == jsonrpc.CodeMethodNotFound {
 		return true
 	}
-	return strings.Contains(err.Error(), "session not found")
+	return strings.Contains(err.Error(), "session not found") ||
+		strings.HasSuffix(err.Error(), http.StatusText(http.StatusNotFound))
 }
 
 var (
@@ -656,7 +662,8 @@ func (w *stderrLogger) emit(line []byte) {
 }
 
 type headerTransport struct {
-	headers map[string]string
+	headers     map[string]string
+	sessionLost chan<- struct{}
 }
 
 func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
@@ -664,7 +671,17 @@ func (h headerTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	for k, v := range h.headers {
 		r.Header.Set(k, v)
 	}
-	return http.DefaultTransport.RoundTrip(r)
+	resp, err := http.DefaultTransport.RoundTrip(r)
+	// the spec ends a session with a 404 to a request that names it, but the sdk
+	// keeps the session when the body is a json-rpc error. only POST counts: a
+	// server without the optional GET stream may answer that with a 404 too
+	if err == nil && resp.StatusCode == http.StatusNotFound && r.Method == http.MethodPost && r.Header.Get("Mcp-Session-Id") != "" {
+		select {
+		case h.sessionLost <- struct{}{}:
+		default:
+		}
+	}
+	return resp, err
 }
 
 type observedTransport struct {
