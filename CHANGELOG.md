@@ -19,6 +19,13 @@
 
 * `search_tools` no longer returns input schemas; clients must use `describe_tools` for selected tools
 
+## [0.3.4](https://github.com/jegork/rusty-gateway/compare/v0.3.3...v0.3.4) (2026-12-14)
+
+
+### Bug Fixes
+
+* send upstreams their own negotiated protocol version ([#17](https://github.com/jegork/rusty-gateway/issues/17)) ([c69cae2](https://github.com/jegork/rusty-gateway/commit/c69cae229fad453d126001eff8880197f9a4871d))
+
 ## [0.3.3](https://github.com/jegork/rusty-gateway/compare/v0.3.2...v0.3.3) (2026-12-13)
 
 
