@@ -85,7 +85,7 @@ The decisive simplification is **dropping multi-tenancy**. MetaMCP allocates per
 
 | Purpose | Module | Why |
 |---|---|---|
-| MCP protocol | `github.com/modelcontextprotocol/go-sdk` v1.7.0 (pinned) | Official. `CommandTransport` for spawning stdio upstreams, `NewStreamableHTTPHandler` for the frontend, `auth.RequireBearerToken` and `auth.ProtectedResourceMetadataHandler` for the resource-server side. |
+| MCP protocol | `github.com/modelcontextprotocol/go-sdk` v1.9.1 (pinned) | Official. `CommandTransport` for spawning stdio upstreams, `NewStreamableHTTPHandler` for the frontend, `auth.RequireBearerToken` and `auth.ProtectedResourceMetadataHandler` for the resource-server side. |
 | HTTP server | `net/http` (stdlib) | Go 1.22+ pattern routing covers `/mcp/{ns}`. |
 | Token validation | `github.com/coreos/go-oidc/v3/oidc` | `NewProvider` handles OIDC discovery and JWKS fetch/cache/rotation. |
 | SQLite driver | `modernc.org/sqlite` | Pure Go, no cgo — preserves the single static binary and cross-compilation. |
@@ -94,7 +94,7 @@ The decisive simplification is **dropping multi-tenancy**. MetaMCP allocates per
 | Logging | `log/slog` (stdlib) | JSON handler, structured, zero dependencies. |
 | Process groups | `os/exec` + `syscall` (stdlib) | `SysProcAttr{Setpgid: true}` and killing the negative PID. |
 
-**Version caveat on the SDK.** v1.7.0 largely rewrote the wire protocol for MCP spec `2026-07-28`, with `MCPGODEBUG` escape-hatch flags for the old behavior — and those flags are scheduled for removal in v1.9.0. Pin an exact version, and treat SDK upgrades as real work rather than routine dependency bumps.
+**Version caveat on the SDK.** Minor releases change wire behavior: v1.7.0 largely rewrote the protocol layer for MCP spec `2026-07-28`, and v1.9.0 changed how a 404 from an upstream is reported. Their `MCPGODEBUG` escape-hatch flags are removed two releases later, so the gateway does not use them. Pin an exact version, and treat SDK upgrades as real work rather than routine dependency bumps.
 
 ---
 

@@ -63,7 +63,7 @@ func TestRemoteUpstream(t *testing.T) {
 	if err != nil || res.Content[0].(*mcp.TextContent).Text != "pong" {
 		t.Fatalf("%v %+v", err, res)
 	}
-	// the sdk drops the session on the 404 once; after that pings are off and
+	// the 404 ends the session once; after that pings are off and
 	// the upstream stays up
 	time.Sleep(700 * time.Millisecond)
 	if st := s.Statuses()[0]; st.State != "ready" || st.Restarts > 1 {
